@@ -8,8 +8,9 @@ import { createInterface } from 'node:readline';
 import { promisify } from 'node:util';
 import type { LotView } from '../grading/lots.js';
 import type { UploadResult } from '../receiving/intake.js';
+import { verifyTape } from '../station/verify.js';
 import { call, upload } from './http-client.js';
-import { makeLot, tape } from './fixtures.js';
+import { damagedSamples, makeLot, tape } from './fixtures.js';
 
 const run = promisify(execFile);
 
@@ -103,14 +104,47 @@ async function main(): Promise<void> {
     assert.deepEqual(raw.body, Buffer.from([5, 0]));
     const after = await call(reopened.port, `${base}/tape?version=1`);
     assert.deepEqual(after.body, complete);
+    // 损坏原带 + 复测补证：先待核，再由已核验封签唯一确定后交给该批。
+    const salvage = makeLot('SALVAGE', lot.open.station);
+    const damaged = damagedSamples(salvage, [1, 2]);
+    const salvageReceipt = await upload(reopened.port, damaged.tapeBytes);
+    assert.equal(salvageReceipt.status, 201);
+    const salvageId = salvageReceipt.json<UploadResult>().receipt.id;
+    const salvageBase = '/lots/LINE-02/SALVAGE';
+    const pending = await call(reopened.port, '/retests', {
+      method: 'POST',
+      chunks: [Buffer.from(JSON.stringify({ records: [{
+        origin: { receipt: salvageId, ...damaged.origin(2) },
+        measurement: { massMg: salvage.samples[1]!.massMg,
+          sugarMilli: salvage.samples[1]!.sugarMilli, color: salvage.samples[1]!.color },
+        candidates: [{ station: 'LINE-02', lot: 'SALVAGE', seq: 2 }],
+      }] }))],
+      headers: { 'content-type': 'application/json' },
+    });
+    assert.equal(pending.status, 201);
+    const pendingRecord = pending.json<{ wave: { records: Record<string, unknown>[] } }>().wave.records[0]!;
+    assert.equal(pendingRecord.status, 'valid');
+    assert.equal(pendingRecord.definite, false);
+    const rawDamaged = await call(reopened.port,
+      `/receipts/${salvageId}/evidence?start=${damaged.origin(2).start}&end=${damaged.origin(2).end}`);
+    assert.deepEqual(rawDamaged.body, damaged.damaged.get(2));
+    await upload(reopened.port, tape([salvage.samples[0]!], 2));
+    assert.equal((await call(reopened.port, salvageBase)).json<LotView>().status, 'verified');
+    const salvageTape = await call(reopened.port, `${salvageBase}/tape?version=2`);
+    assert.equal(salvageTape.status, 200);
+    assert.deepEqual(salvageTape.body, tape(salvage.records, 2));
+    assert.equal(verifyTape(salvageTape.body).lot.digest, salvage.seal.digest);
+
     const precise = makeLot('PRECISION', lot.open.station, true);
     assert.equal((await upload(reopened.port, tape(precise.records))).status, 201);
     const incompatible = await call(reopened.port, '/lots/LINE-02/PRECISION/tape?version=1');
     const compatible = await call(reopened.port, '/lots/LINE-02/PRECISION/tape?version=2');
     assert.equal(incompatible.status, 422);
     assert.equal(compatible.status, 200);
-    console.log(JSON.stringify({ 阶段: '重启后补传幂等和旧版精度保护', retry: retry.status,
-      legacy: incompatible.status, current: compatible.status, evidence: raw.body.toString('hex') }));
+      console.log(JSON.stringify({ 阶段: '重启后补传幂等、损坏原带复测补证和旧版精度保护',
+      retry: retry.status, legacy: incompatible.status, current: compatible.status,
+      evidence: raw.body.toString('hex'), retest: pendingRecord.status,
+      salvage: verifyTape(salvageTape.body).lot.status }));
   } finally {
     try {
       if (child) {

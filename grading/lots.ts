@@ -11,7 +11,12 @@ import {
 } from '../wire/record.js';
 import { gradeCounts, missingRanges, sealDigest, type GradeCounts, type MissingRange } from './policy.js';
 
-export type Evidence = Span & { receipt: string; version: Version };
+export type Evidence = Span & {
+  receipt: string;
+  version: Version;
+  origin?: 'retest';
+  retest?: string;
+};
 type Observation = { record: TapeRecord; evidence: Evidence; decision: IntakeDecision };
 type Slot = {
   variants: Map<string, TapeRecord>;
@@ -45,6 +50,31 @@ export type SlotView = {
   offset: number;
   nextOffset: number | null;
   observations: Observation[];
+};
+
+export type SlotState =
+  | { kind: 'absent' }
+  | { kind: 'unique'; record: TapeRecord }
+  | { kind: 'ambiguous'; variantCount: number };
+
+/**
+ * 批次的结构化快照。补证判定只使用已验证的帧和现场附带的复测值，
+ * 不会从损坏帧的字节里猜内容。
+ */
+export type LotFacts = {
+  identity: LotIdentity;
+  open: OpenRecord | null;
+  openCount: number;
+  expected: number | null;
+  seal: SealRecord | null;
+  sealCount: number;
+  conflictSlots: number[];
+  unexpected: number[];
+  /** 已唯一确定的测量槽位。 */
+  samples: Map<number, SampleRecord>;
+  /** 开批范围内尚未收到的测量槽位。 */
+  missing: number[];
+  structuralOk: boolean;
 };
 
 function uniqueRecord(slots: Map<number, Slot>, seq: number): TapeRecord | undefined {
@@ -157,6 +187,56 @@ class Lot {
     return { view: { ...view, status, reason }, verified: null };
   }
 
+  facts(): LotFacts {
+    const open = uniqueRecord(this.#slots, 0);
+    const expected = open?.kind === 'open' ? open.expected : null;
+    const facts: LotFacts = {
+      identity: { ...this.identity },
+      open: open?.kind === 'open' ? open : null,
+      openCount: this.#slots.get(0)?.variants.size ?? 0,
+      expected,
+      seal: null,
+      sealCount: 0,
+      conflictSlots: [],
+      unexpected: [],
+      samples: new Map(),
+      missing: [],
+      structuralOk: false,
+    };
+    for (const [seq, { variants }] of this.#slots) {
+      if (variants.size > 1) {
+        facts.conflictSlots.push(seq);
+        continue;
+      }
+      const record = variants.values().next().value!;
+      if (record.kind === 'sample') {
+        facts.samples.set(seq, record);
+      }
+      if (record.kind === 'seal') {
+        facts.seal = record;
+        facts.sealCount++;
+      }
+      if (expected !== null && seq !== 0) {
+        const required = seq <= expected ? 'sample' : 'seal';
+        if (seq > expected + 1 || record.kind !== required) {
+          facts.unexpected.push(seq);
+        }
+      }
+    }
+    facts.conflictSlots.sort((a, b) => a - b);
+    facts.unexpected.sort((a, b) => a - b);
+    if (expected !== null) {
+      for (let seq = 1; seq <= expected; seq++) {
+        if (!this.#slots.has(seq) || this.#slots.get(seq)!.variants.size > 1) {
+          facts.missing.push(seq);
+        }
+      }
+    }
+    facts.structuralOk = facts.open !== null && facts.conflictSlots.length === 0 &&
+      facts.unexpected.length === 0;
+    return facts;
+  }
+
   slot(seq: number, offset: number, limit: number): SlotView | undefined {
     const slot = this.#slots.get(seq);
     if (!slot) {
@@ -192,6 +272,14 @@ export class Lots {
 
   review(identity: LotIdentity): Review | undefined {
     return this.#lots.get(lotKey(identity))?.review();
+  }
+
+  facts(identity: LotIdentity): LotFacts | undefined {
+    return this.#lots.get(lotKey(identity))?.facts();
+  }
+
+  exists(identity: LotIdentity): boolean {
+    return this.#lots.has(lotKey(identity));
   }
 
   slot(identity: LotIdentity, seq: number, offset: number, limit: number): SlotView | undefined {

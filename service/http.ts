@@ -1,6 +1,7 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { DepotError, MAX_RECEIPTS, MAX_UPLOAD_BYTES } from '../depot/receipts.js';
 import { Intake, IntakeError, MAX_OUTCOMES } from '../receiving/intake.js';
+import { MAX_RETEST_BYTES } from '../grading/retests.js';
 import {
   isIdentifier,
   isVersion,
@@ -14,6 +15,7 @@ const MAX_TARGET_BYTES = 512;
 const DEFAULT_PAGE = 20;
 const MAX_PAGE = 50;
 const BINARY = 'application/octet-stream';
+const JSON_MEDIA = 'application/json';
 
 function integer(value: string | null, name: string, min: number, max: number): number {
   if (value === null || !/^(0|[1-9][0-9]*)$/.test(value)) {
@@ -70,26 +72,27 @@ function allowed(request: IncomingMessage, response: ServerResponse, method: 'GE
   }
 }
 
-async function readTape(request: IncomingMessage): Promise<Buffer> {
-  if (request.headers['content-type']?.trim().toLowerCase() !== BINARY ||
+async function readBody(request: IncomingMessage, mediaType: string, maximum: number,
+  budget: string): Promise<Buffer> {
+  if (request.headers['content-type']?.trim().toLowerCase() !== mediaType ||
       request.headers['content-encoding'] !== undefined) {
     throw new IntakeError('unsupported-media-type', 415);
   }
   const length = request.headers['content-length'];
-  if (length !== undefined && Number(length) > MAX_UPLOAD_BYTES) {
-    throw new IntakeError('byte-budget', 413, { maximum: MAX_UPLOAD_BYTES });
+  if (length !== undefined && Number(length) > maximum) {
+    throw new IntakeError(budget, 413, { maximum });
   }
   const declared = length === undefined ? undefined : Number(length);
   // 限制保留的字节和分块对象数量，不依赖发送者的切块方式。
-  let body = Buffer.alloc(Math.min(declared ?? 8 * 1024, MAX_UPLOAD_BYTES));
+  let body = Buffer.alloc(Math.min(declared ?? 8 * 1024, maximum));
   let size = 0;
   for await (const chunk of request.iterator({ destroyOnReturn: false }) as AsyncIterable<Buffer>) {
     const end = size + chunk.length;
-    if (end > MAX_UPLOAD_BYTES) {
-      throw new IntakeError('byte-budget', 413, { maximum: MAX_UPLOAD_BYTES });
+    if (end > maximum) {
+      throw new IntakeError(budget, 413, { maximum });
     }
     if (end > body.length) {
-      const expanded = Buffer.alloc(Math.min(MAX_UPLOAD_BYTES, Math.max(end, body.length * 2)));
+      const expanded = Buffer.alloc(Math.min(maximum, Math.max(end, body.length * 2)));
       body.copy(expanded, 0, 0, size);
       body = expanded;
     }
@@ -100,6 +103,14 @@ async function readTape(request: IncomingMessage): Promise<Buffer> {
     throw new IntakeError('incomplete-request', 400);
   }
   return body.subarray(0, size);
+}
+
+function readTape(request: IncomingMessage): Promise<Buffer> {
+  return readBody(request, BINARY, MAX_UPLOAD_BYTES, 'byte-budget');
+}
+
+function readJson(request: IncomingMessage): Promise<Buffer> {
+  return readBody(request, JSON_MEDIA, MAX_RETEST_BYTES, 'retest-budget');
 }
 
 async function route(intake: Intake, request: IncomingMessage, response: ServerResponse): Promise<void> {
@@ -123,6 +134,12 @@ async function route(intake: Intake, request: IncomingMessage, response: ServerR
     allowed(request, response, 'GET');
     queries(url, []);
     json(response, 200, await intake.receipt(first));
+    return;
+  }
+  if (resource === 'receipts' && first && second === 'retests' && parts.length === 3) {
+    allowed(request, response, 'GET');
+    queries(url, []);
+    json(response, 200, { items: await intake.receiptRetests(first) });
     return;
   }
   if (resource === 'receipts' && first && second === 'evidence' && parts.length === 3) {
@@ -155,6 +172,37 @@ async function route(intake: Intake, request: IncomingMessage, response: ServerR
     allowed(request, response, 'GET');
     queries(url, []);
     json(response, 200, await intake.lot(identity(first, second)));
+    return;
+  }
+  if (resource === 'retests' && parts.length === 1) {
+    if (request.method === 'POST') {
+      queries(url, []);
+      const result = await intake.submitWave(await readJson(request));
+      response.setHeader('location', `/retests/${result.wave.id}`);
+      json(response, result.replay ? 200 : 201, result);
+      return;
+    }
+    allowed(request, response, 'GET');
+    queries(url, []);
+    json(response, 200, { items: await intake.waves() });
+    return;
+  }
+  if (resource === 'retests' && first && parts.length === 2) {
+    allowed(request, response, 'GET');
+    queries(url, []);
+    json(response, 200, await intake.wave(first));
+    return;
+  }
+  if (resource === 'retests' && first && second === 'resolve' && parts.length === 3) {
+    allowed(request, response, 'POST');
+    queries(url, []);
+    json(response, 200, await intake.resolve(first, await readJson(request)));
+    return;
+  }
+  if (resource === 'lots' && action === 'retests' && parts.length === 4) {
+    allowed(request, response, 'GET');
+    queries(url, []);
+    json(response, 200, { items: await intake.lotRetests(identity(first, second)) });
     return;
   }
   if (resource === 'lots' && action === 'slots' && last && parts.length === 5) {

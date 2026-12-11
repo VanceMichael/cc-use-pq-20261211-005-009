@@ -33,3 +33,62 @@ export function scan(tape: Buffer, chunk = tape.length || 1): FrameOutcome[] {
   }
   return events;
 }
+
+/** 把一条测量的帧体改坏，只留下可定位的原始字节范围。 */
+function damage(frame: Buffer): Buffer {
+  const damaged = Buffer.from(frame.subarray(0, -1));
+  damaged[1] = 9;
+  return Buffer.concat([damaged, Buffer.from([0])]);
+}
+
+/** 收件时保留一条测量为损坏帧，其余（含开批与封签）正常。 */
+export function damagedLot(lot: ReturnType<typeof makeLot>, sampleIndex = 1, version: Version = 2) {
+  const frames = lot.records.map(record => encodeFrame(record, version));
+  const damaged = damage(frames[sampleIndex + 1]!);
+  const tapeBytes = Buffer.concat([
+    ...frames.slice(0, sampleIndex + 1), damaged, ...frames.slice(sampleIndex + 2),
+  ]);
+  return { tapeBytes, damaged };
+}
+
+/** 多条测量同时损坏；损坏帧按测量槽位编号索引。 */
+export function damagedSamples(lot: ReturnType<typeof makeLot>,
+  sampleIndexes: readonly number[], version: Version = 2) {
+  const frames = lot.records.map(record => encodeFrame(record, version));
+  const damaged = new Map<number, Buffer>();
+  const parts: Buffer[] = [];
+  for (const [index, frame] of frames.entries()) {
+    if (index === 0) {
+      parts.push(frame);
+      continue;
+    }
+    const record = lot.records[index]!;
+    if (record.kind === 'sample' && sampleIndexes.includes(record.seq)) {
+      const broken = damage(frame);
+      damaged.set(record.seq, broken);
+      parts.push(broken);
+    } else {
+      parts.push(frame);
+    }
+  }
+  const tapeBytes = Buffer.concat(parts);
+  return {
+    tapeBytes,
+    origin(seq: number) {
+      const frame = damaged.get(seq);
+      if (!frame) {
+        throw new Error(`槽位 ${seq} 没有损坏帧`);
+      }
+      return locate(tapeBytes, frame);
+    },
+    damaged,
+  };
+}
+
+export function locate(tapeBytes: Buffer, target: Buffer): { start: number; end: number } {
+  const start = tapeBytes.indexOf(target);
+  if (start < 0) {
+    throw new Error('损坏帧不在收件中');
+  }
+  return { start, end: start + target.length };
+}
